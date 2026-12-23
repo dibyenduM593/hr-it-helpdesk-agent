@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: helpdesk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-admin}
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD:-local-agent}
+      MCP_DB_PASSWORD: ${MCP_DB_PASSWORD:-local-mcp}
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP, because the first-run setup server only listens on the local socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d helpdesk"]
+      interval: 3s
+      retries: 20
+
+  # Not published to the host: only the app container can reach it.
+  mcp:
+    build: .
+    command: python -m app.mcp_server
+    environment:
+      MCP_DATABASE_URL: postgresql://mcp_server:${MCP_DB_PASSWORD:-local-mcp}@postgres:5432/helpdesk
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      AGENT_DATABASE_URL: postgresql://agent_app:${AGENT_DB_PASSWORD:-local-agent}@postgres:5432/helpdesk
+      MCP_URL: http://mcp:9000/mcp
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres: { condition: service_healthy }
+      mcp: { condition: service_started }
+
+  # Only for "docker compose run --rm tests". Holds both logins, to check what each can do.
+  tests:
+    build: .
+    profiles: [test]
+    command: python -m pytest -q
+    environment:
+      AGENT_DATABASE_URL: postgresql://agent_app:${AGENT_DB_PASSWORD:-local-agent}@postgres:5432/helpdesk
+      MCP_DATABASE_URL: postgresql://mcp_server:${MCP_DB_PASSWORD:-local-mcp}@postgres:5432/helpdesk
+      MCP_URL: http://mcp:9000/mcp
+    depends_on:
+      postgres: { condition: service_healthy }
+      mcp: { condition: service_started }
+
+volumes:
+  pgdata:

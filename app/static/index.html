@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HR and IT helpdesk</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #f4f5f2; color: #1d2420; }
+  main { max-width: 720px; height: 100dvh; margin: auto; padding: 20px 16px; display: flex; flex-direction: column; gap: 14px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  label { font-size: 14px; color: #55605a; }
+  #chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 12px; overflow-wrap: anywhere; }
+  .you { align-self: flex-end; background: #1f5f46; color: #fff; }
+  .bot { align-self: flex-start; background: #fff; border: 1px solid #dcdfd9; }
+  .bot.refused { border-color: #c98a2b; background: #fdf6e9; }
+  .meta { margin-top: 6px; font-size: 13px; color: #55605a; }
+  .you .meta { color: #cfe3d9; }
+  form { display: flex; gap: 8px; }
+  input, select, button { font: inherit; padding: 10px 12px; border: 1px solid #b9c0ba; border-radius: 8px; background: #fff; color: inherit; }
+  input { flex: 1; min-width: 0; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #send { background: #1f5f46; border-color: #1f5f46; color: #fff; }
+  #mic.on { background: #b3261e; border-color: #b3261e; color: #fff; }
+  :focus-visible { outline: 3px solid #7fb89f; outline-offset: 1px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>HR and IT helpdesk</h1>
+    <label>Signed in as
+      <select id="who">
+        <option value="E101">E101 Asha, Engineering</option>
+        <option value="E102" selected>E102 Rohan, Sales</option>
+        <option value="E103">E103 Fatima, Finance</option>
+        <option value="E201">E201 Priya, HR</option>
+      </select>
+    </label>
+  </header>
+  <div id="chat" aria-live="polite"></div>
+  <form id="form">
+    <input id="text" placeholder="Ask about leave, expenses, laptops, passwords" maxlength="1000" autocomplete="off" aria-label="Your question">
+    <button id="send">Send</button>
+    <button id="mic" type="button">Speak</button>
+  </form>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let session = crypto.randomUUID();
+let recorder = null;
+
+function add(kind, text, meta) {
+  const box = document.createElement("div");
+  box.className = "msg " + kind;
+  box.textContent = text;               // textContent, so an answer can never inject HTML
+  if (meta) {
+    const line = document.createElement("div");
+    line.className = "meta";
+    line.textContent = meta;
+    box.append(line);
+  }
+  $("chat").append(box);
+  box.scrollIntoView();
+  return box;
+}
+
+function showAnswer(r) {
+  const refused = r.category === "injection" || r.category === "off_topic";
+  const meta = [];
+  if (refused) meta.push("Blocked by guardrail: " + r.category.replace("_", " "));
+  if (r.sources.length) meta.push("Sources: " + r.sources.join("; "));
+  if (r.tools_used.length) meta.push("Tools: " + [...new Set(r.tools_used)].join(", "));
+  add("bot" + (refused ? " refused" : ""), r.answer, meta.join(" | "));
+}
+
+async function send(url, options) {
+  $("send").disabled = $("mic").disabled = true;
+  const waiting = add("bot", "Working on it...");
+  try {
+    const response = await fetch(url, { method: "POST", ...options });
+    const body = await response.json();
+    waiting.remove();
+    if (!response.ok) {
+      add("bot", typeof body.detail === "string" ? body.detail : "That request was not valid.");
+      return null;
+    }
+    return body;
+  } catch {
+    waiting.remove();
+    add("bot", "I couldn't reach the server. Please try again.");
+    return null;
+  } finally {
+    $("send").disabled = $("mic").disabled = false;
+  }
+}
+
+$("form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const question = $("text").value.trim();
+  if (!question) return;
+  $("text").value = "";
+  add("you", question);
+  const r = await send("/api/ask", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, employee_id: $("who").value, session_id: session }),
+  });
+  if (r) showAnswer(r);
+});
+
+// Changing person starts a new conversation.
+$("who").addEventListener("change", () => { session = crypto.randomUUID(); $("chat").replaceChildren(); });
+
+$("mic").addEventListener("click", async () => {
+  if (recorder) { recorder.stop(); return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    add("bot", "I need permission to use the microphone.");
+    return;
+  }
+  const parts = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => parts.push(e.data);
+  recorder.onstop = async () => {
+    stream.getTracks().forEach((t) => t.stop());
+    recorder = null;
+    $("mic").textContent = "Speak";
+    $("mic").classList.remove("on");
+    const form = new FormData();
+    form.append("audio", await toWav(new Blob(parts)), "question.wav");
+    form.append("employee_id", $("who").value);
+    form.append("session_id", session);
+    const r = await send("/api/voice", { body: form });
+    if (!r) return;
+    add("you", r.question, "Spoken");
+    showAnswer(r);
+    speak(r);
+  };
+  recorder.start();
+  $("mic").textContent = "Stop";
+  $("mic").classList.add("on");
+});
+
+function speak(r) {
+  if (r.audio) {
+    new Audio("data:audio/wav;base64," + r.audio).play();
+  } else {
+    speechSynthesis.speak(new SpeechSynthesisUtterance(r.answer.replace(/\s*\[[^\]]*-policy: [^\]]*\]/g, "")));
+  }
+}
+
+// Browsers record in different formats. Whisper works on 16 kHz mono, so always send that, as WAV.
+async function toWav(blob) {
+  const rate = 16000;
+  const decoded = await new OfflineAudioContext(1, 1, rate).decodeAudioData(await blob.arrayBuffer());
+  const offline = new OfflineAudioContext(1, decoded.length, rate);
+  const source = offline.createBufferSource();
+  source.buffer = decoded;
+  source.connect(offline.destination);
+  source.start();
+  const samples = (await offline.startRendering()).getChannelData(0);
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const ascii = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  ascii(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); ascii(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  ascii(36, "data"); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((s, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  return new Blob([view], { type: "audio/wav" });
+}
+</script>
+</body>
+</html>
